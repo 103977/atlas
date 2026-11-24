@@ -1,0 +1,4 @@
+.venv/
+__pycache__/
+deploy/*.zip
+deploy/out-*.json

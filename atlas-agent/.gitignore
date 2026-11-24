@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+deploy/*.zip
+deploy/out-*.json
+deploy/inline-policy.json
+.atlas_case

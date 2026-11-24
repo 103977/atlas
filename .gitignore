@@ -1,0 +1,17 @@
+# python
+**/.venv/
+**/__pycache__/
+# deploy artifacts and outputs
+**/deploy/*.zip
+**/deploy/out-*.json
+**/deploy/inline-policy.json
+**/deploy/agent-ws-policy.json
+**/deploy/router-policy.json
+atlas-agent/.atlas_case
+# frontend
+atlas-main/atlas-main/node_modules/
+atlas-main/atlas-main/dist/
+atlas-main.zip
+# local secrets
+.env
+.env.*

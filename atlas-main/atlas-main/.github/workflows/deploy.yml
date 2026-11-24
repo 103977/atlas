@@ -1,0 +1,109 @@
+name: Deploy Frontend to Amplify
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  AMPLIFY_APP_ID: ${{ vars.AMPLIFY_APP_ID }}
+
+jobs:
+  deploy-frontend:
+    runs-on: [self-hosted, windows, x64]        # ← CHANGED (was ubuntu-latest)
+    defaults:
+      run:
+        shell: bash                              # ← ADDED (Windows defaults to PowerShell)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tools                       # ← ADDED (optional but useful first run)
+        run: |
+          git --version
+          node --version
+          npm --version
+          aws --version
+          jq --version
+
+      - name: Configure AWS credentials (OIDC, manual)
+        run: |
+          # 1. Get the OIDC token from GitHub
+          OIDC_TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
+
+          # 2. Exchange it for temporary AWS credentials
+          CREDS=$(aws sts assume-role-with-web-identity \
+            --role-arn "${{ vars.AWS_IAM_ROLE_ARN }}" \
+            --role-session-name "github-actions-deploy" \
+            --web-identity-token "$OIDC_TOKEN" \
+            --duration-seconds 3600 \
+            --query 'Credentials' --output json)
+
+          # 3. Mask secrets in logs and export for later steps
+          AK=$(echo "$CREDS" | jq -r '.AccessKeyId')
+          SK=$(echo "$CREDS" | jq -r '.SecretAccessKey')
+          ST=$(echo "$CREDS" | jq -r '.SessionToken')
+          echo "::add-mask::$SK"
+          echo "::add-mask::$ST"
+          echo "AWS_ACCESS_KEY_ID=$AK" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$SK" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$ST" >> "$GITHUB_ENV"
+          echo "AWS_DEFAULT_REGION=${{ vars.AWS_REGION }}" >> "$GITHUB_ENV"
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+        env:
+          VITE_COGNITO_CLIENT_ID: ${{ vars.VITE_COGNITO_CLIENT_ID }}
+          VITE_COGNITO_POOL_ID: ${{ vars.VITE_COGNITO_POOL_ID }}
+          VITE_HISTORY_API_BASE: ${{ vars.VITE_HISTORY_API_BASE }}
+          VITE_WS_URL: ${{ vars.VITE_WS_URL }}
+          
+      - name: Zip build artifacts
+        run: |
+          rm -f artifacts.zip
+          python -c "import shutil; shutil.make_archive('artifacts', 'zip', 'dist')"
+
+      - name: Verify zip integrity
+        run: |
+          # A valid zip starts with the bytes "PK"
+          head -c 2 artifacts.zip
+          echo ""
+          ls -la artifacts.zip
+          python -c "import zipfile; z=zipfile.ZipFile('artifacts.zip'); print(z.namelist()); z.testzip()" 2>/dev/null || \
+            tar.exe -tf artifacts.zip
+            
+      - name: Create Amplify deployment
+        id: create_deployment
+        run: |
+          RESULT=$(aws amplify create-deployment \
+            --app-id ${{ env.AMPLIFY_APP_ID }} \
+            --branch-name main)
+          echo "job_id=$(echo $RESULT | jq -r '.jobId')" >> "$GITHUB_OUTPUT"
+          echo "upload_url=$(echo $RESULT | jq -r '.zipUploadUrl')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload zip to Amplify
+        run: |
+          curl --fail -X PUT \
+            -H "Content-Type: application/zip" \
+            --data-binary @artifacts.zip \
+            "${{ steps.create_deployment.outputs.upload_url }}"
+
+      - name: Start deployment
+        run: |
+          aws amplify start-deployment \
+            --app-id ${{ env.AMPLIFY_APP_ID }} \
+            --branch-name main \
+            --job-id ${{ steps.create_deployment.outputs.job_id }}

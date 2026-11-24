@@ -1,0 +1,879 @@
+"""
+IPL API — Postgres-backed full-text patent search.
+OpenSearch fully removed; patent text search now runs on the
+patent_fulltext table (tsvector + GIN index).
+"""
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from mangum import Mangum
+from typing import Optional, List
+from pydantic import BaseModel
+import db
+import re
+from uuid import uuid4   # add near the top imports
+
+# ══════════════════════════════════════════════════════════════════════════════
+# APP
+# ══════════════════════════════════════════════════════════════════════════════
+app = FastAPI(
+    title       = "IPL API",
+    description = "IP Landscape Analytics — Otsuka Holdings",
+    version     = "1.0.0"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins  = ["*"],   # tighten to your Amplify domain in production
+    allow_methods  = ["*"],
+    allow_headers  = ["*"],
+)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# MODELS
+# ══════════════════════════════════════════════════════════════════════════════
+# ── add to MODELS ─────────────────────────────────────────────────────────────
+class PatentSearchHit(BaseModel):
+    patent_id      : str
+    score          : float
+    title_abstract : str
+
+class PatentStoreRequest(BaseModel):
+    terms        : str
+    cpc_subclass : str
+    limit        : Optional[int] = 50
+
+class PatentStoreResponse(BaseModel):
+    search_id    : str
+    terms        : List[str]
+    stored_count : int
+    sample       : List[PatentSearchHit] 
+
+class PatentSearchResponse(BaseModel):
+    terms        : List[str]
+    total_hits   : int
+    results      : List[PatentSearchHit]
+
+class PatentIdsResponse(BaseModel):
+    terms      : List[str]
+    total_ids  : int
+    patent_ids : List[str]
+
+class PatentText(BaseModel):
+    patent_id      : str
+    title_abstract : str
+    claims         : Optional[str] = None
+
+class PatentTextResponse(BaseModel):
+    requested  : int
+    found      : int
+    results    : List[PatentText]
+    not_found  : List[str]
+
+class EntityScore(BaseModel):
+    canonical_parent_key : str
+    patent_asset_index   : float
+    active_families      : int
+    avg_ci               : float
+    avg_tr               : float
+    avg_mc               : float
+    max_ci               : float
+
+class LeaderboardResponse(BaseModel):
+    total    : int
+    page     : int
+    per_page : int
+    results  : List[EntityScore]
+
+class TechBreakdown(BaseModel):
+    cpc_subclass : str
+    families     : int
+    total_ci     : float
+    pct_of_total : float
+
+class CitationTrend(BaseModel):
+    grant_year      : int
+    active_families : int
+    avg_ci          : float
+    total_ci        : float
+
+class TopFamily(BaseModel):
+    family_id            : int
+    grant_year           : Optional[int]
+    competitive_impact   : float
+    technology_relevance : float
+    market_coverage      : float
+    years_remaining      : Optional[float]
+    member_count         : Optional[int]
+
+class EntityProfile(BaseModel):
+    canonical_parent_key : str
+    ultimate_parent_name : Optional[str]
+    hierarchy_source     : Optional[str]
+    patent_asset_index   : float
+    active_families      : int
+    avg_ci               : float
+    avg_tr               : float
+    avg_mc               : float
+    max_ci               : float
+    tech_breakdown       : List[TechBreakdown]
+    citation_trend       : List[CitationTrend]
+    top_families         : List[TopFamily]
+
+class SearchResult(BaseModel):
+    canonical_parent_key : str
+    ultimate_parent_name : Optional[str]
+    patent_asset_index   : Optional[float]
+    active_families      : Optional[int]
+
+class SearchResponse(BaseModel):
+    query   : str
+    results : List[SearchResult]
+
+class EmergenceResult(BaseModel):
+    cpc_group         : str
+    recent_families   : int
+    prior_families    : int
+    filing_growth     : float
+    avg_acceleration  : Optional[float]
+    new_entrant_count : int
+    emergence_score   : float
+
+class GreenResult(BaseModel):
+    canonical_parent_key : str
+    total_green_pai      : float
+    green_families       : int
+
+class QueryRequest(BaseModel):
+    sql:         str
+    params:      Optional[List] = None
+    description: Optional[str] = ""
+
+# ══════════════════════════════════════════════════════════════════════════════
+# POSTGRES FULL-TEXT HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+def _terms_to_tsquery(term_list):
+    """
+    Convert comma-separated terms into a tsquery string.
+      • single word  -> word
+      • multi word   -> phrase via <-> (in-order adjacency)
+    All terms OR'd together with |.
+    e.g. ["ovarian", "in vitro fertilization"] -> "ovarian | (in <-> vitro <-> fertilization)"
+    """
+    pieces = []
+    for t in term_list:
+        words = [w for w in re.findall(r"\w+", t.lower()) if w]
+        if not words:
+            continue
+        if len(words) > 1:
+            pieces.append("(" + " <-> ".join(words) + ")")
+        else:
+            pieces.append(words[0])
+    return " | ".join(pieces)
+
+# ══════════════════════════════════════════════════════════════════════════════
+# QUERY CLEANING (entity-name normalization — kept for /api/search use)
+# ══════════════════════════════════════════════════════════════════════════════
+SUFFIXES = sorted([
+    # Multi-word (must come first)
+    r"\bkabushiki\s+kaisha\b", r"\bgodo\s+kaisha\b", r"\bgomei\s+kaisha\b",
+    r"\bgoshi\s+kaisha\b", r"\bsdn\s+bhd\b", r"\bpte\s+ltd\b",
+    r"\bpvt\s+ltd\b", r"\bpty\s+ltd\b", r"\bco\s+ltd\b",
+    r"\bcty\s+tnhh\b", r"\bcty\s+cp\b",
+    r"\bs\s+a\s+de\s+c\s+v\b", r"\bs\s+de\s+r\s+l\b",
+    r"\bsp\s+z\s+o\s+o\b", r"\bgmbh\s+co\s+kg\b",
+    r"\bab\s+publ\b", r"\bpt\s+tbk\b", r"\bmit\s+beschr\b",
+    r"\bhaftungsbeschrankt\b",
+
+    # Two-letter codes with spaces
+    r"\bs\s+a\s+s\b", r"\bs\s+a\s+a\b", r"\bs\s+a\s+c\b",
+    r"\bs\s+r\s+l\b", r"\bs\s+p\s+a\b", r"\bs\s+n\s+c\b",
+    r"\bs\s+r\s+o\b", r"\bd\s+o\s+o\b", r"\bi\s+k\s+e\b",
+    r"\bs\s+a\b", r"\bs\s+l\b", r"\ba\s+s\b", r"\bk\s+s\b",
+    r"\bi\s+s\b", r"\bk\s+k\b", r"\bg\s+k\b", r"\bd\s+d\b",
+    r"\ba\s+e\b", r"\be\s+p\s+e\b", r"\bo\s+e\b",
+    r"\bl\s+l\s+c\b", r"\bl\s+l\s+p\b", r"\bl\s+p\b",
+    r"\bp\s+c\b", r"\be\s+g\b", r"\be\s+v\b",
+
+    # Long single-word suffixes
+    r"\bincorporated\b", r"\bcorporation\b", r"\baktiengesellschaft\b",
+    r"\baktieselskab\b", r"\baktiebolag\b", r"\baktsiaselts\b",
+    r"\baksjeselskap\b", r"\banpartsselskab\b", r"\bosakeyhtio\b",
+    r"\binteressentskab\b", r"\bkommanditselskab\b",
+    r"\bsendirian\b", r"\bberhad\b", r"\beireli\b",
+    r"\bbesloten\b", r"\bvennootschap\b", r"\bgesellschaft\b",
+    r"\bsocieta\b", r"\bsociedad\b", r"\bsociete\b", r"\baktien\b",
+    r"\bcompanies\b", r"\bcompany\b", r"\bcompanie\b",
+    r"\bholdings\b", r"\bholding\b", r"\binternational\b",
+    r"\bworldwide\b", r"\blimitee\b", r"\blimited\b", r"\bincorporee\b",
+
+    # Short single-word
+    r"\bltda\b", r"\bsarl\b", r"\bsasu\b", r"\beurl\b",
+    r"\bsnc\b", r"\bscs\b", r"\bgie\b", r"\bspa\b", r"\bsrl\b",
+    r"\bcorp\b", r"\bsas\b", r"\bsaa\b", r"\bsac\b", r"\bvof\b",
+    r"\bbhd\b", r"\bpte\b", r"\bopc\b", r"\bplt\b",
+    r"\bgmbh\b", r"\boyj\b", r"\basa\b", r"\baps\b", r"\bsae\b",
+    r"\bsaog\b", r"\bsaoc\b", r"\bfze\b", r"\bfzc\b",
+    r"\baulc\b", r"\bbculc\b", r"\bnsulc\b", r"\bunltd\b", r"\bultd\b",
+    r"\beeig\b", r"\blllp\b", r"\bpllc\b", r"\bl3c\b", r"\bpbc\b",
+    r"\bsarf\b", r"\bltee\b", r"\bnyrt\b", r"\bzrt\b",
+    r"\bpao\b", r"\booo\b", r"\bao\b",
+
+    # Two-letter codes
+    r"\bllp\b", r"\bllc\b", r"\bslp\b", r"\bcic\b", r"\bcio\b",
+    r"\buks\b", r"\bplc\b", r"\bltd\b", r"\bpty\b", r"\binc\b",
+    r"\bcoop\b", r"\bkft\b", r"\bohg\b", r"\bgbr\b", r"\bkga\b",
+    r"\bkgaa\b", r"\bsce\b", r"\bcv\b", r"\bbv\b", r"\bnv\b",
+    r"\bag\b", r"\bug\b", r"\bkg\b", r"\bse\b",
+    r"\bab\b", r"\bas\b", r"\boy\b", r"\bou\b", r"\bnl\b",
+    r"\bpt\b", r"\bcc\b", r"\bad\b", r"\bood\b", r"\bgsk\b",
+    r"\bgmk\b", r"\bfsb\b", r"\bna\b",
+
+    # Single-letter / very short
+    r"\bco\b",
+
+    # Filler words
+    r"\bthe\b", r"\bof\b", r"\band\b", r"\bgroup\b",
+], key=len, reverse=True)
+
+seen = set()
+SUFFIXES = [s for s in SUFFIXES if not (s in seen or seen.add(s))]
+_SUFFIX_RE = re.compile("|".join(SUFFIXES), re.IGNORECASE)
+
+def clean_query(q: str) -> str:
+    """Strip legal/filler suffixes so 'samsung group' -> 'samsung'."""
+    c = _SUFFIX_RE.sub(" ", q.lower())
+    c = re.sub(r"[.,]", " ", c)
+    c = re.sub(r"\s+", " ", c).strip()
+    return c
+
+# ══════════════════════════════════════════════════════════════════════════════
+# HEALTH
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/health")
+def health():
+    row = db.query_one("SELECT COUNT(*) AS n FROM entity_scores")
+    return {"status": "ok", "entity_scores": row["n"]}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 1. LEADERBOARD
+# ══════════════════════════════════════════════════════════════════════════════
+VALID_SORT = {"patent_asset_index","avg_ci","avg_tr","avg_mc","active_families"}
+
+VALID_SORT_TECH = {
+    "patent_asset_index": "patent_asset_index",
+    "active_families":    "active_families",
+    "avg_ci":             "avg_ci",
+    "avg_tr":             "avg_tr",
+    "avg_mc":             "avg_mc",
+    "max_ci":             "max_ci",
+}
+
+@app.get("/api/leaderboard", response_model=LeaderboardResponse)
+def leaderboard(
+    page         : int            = Query(1,   ge=1),
+    per_page     : int            = Query(25,  ge=1, le=100),
+    min_families : int            = Query(1,   ge=1),
+    sort_by      : str            = Query("patent_asset_index"),
+    cpc_subclass : Optional[str]  = None
+):
+    if sort_by not in VALID_SORT:
+        sort_by = "patent_asset_index"
+
+    offset = (page - 1) * per_page
+
+    if cpc_subclass:
+        subclasses = [s.strip() for s in cpc_subclass.split(",") if s.strip()]
+        ph = ",".join(["%s"] * len(subclasses))
+        tech_sort = VALID_SORT_TECH.get(sort_by, "patent_asset_index")
+
+        count_row = db.query_one(f"""
+            SELECT COUNT(*) AS n FROM (
+                SELECT fo.canonical_parent_key
+                FROM family_ownership fo
+                JOIN family_scores fs        ON fs.family_id = fo.family_id
+                JOIN technology_relevance tr ON tr.family_id = fo.family_id
+                WHERE fo.family_status = 'active'
+                AND fo.canonical_parent_key <> 'unassigned'
+                AND tr.cpc_subclass IN ({ph})
+                GROUP BY fo.canonical_parent_key
+                HAVING COUNT(*) >= %s
+            ) sub
+        """, (*subclasses, min_families))
+
+        rows = db.query(f"""
+            SELECT
+                fo.canonical_parent_key,
+                SUM(fs.competitive_impact)        AS patent_asset_index,
+                COUNT(*)                          AS active_families,
+                AVG(fs.competitive_impact)        AS avg_ci,
+                AVG(fs.technology_relevance)      AS avg_tr,
+                AVG(fs.market_coverage)           AS avg_mc,
+                MAX(fs.competitive_impact)        AS max_ci
+            FROM family_ownership fo
+            JOIN family_scores fs        ON fs.family_id = fo.family_id
+            JOIN technology_relevance tr ON tr.family_id = fo.family_id
+            WHERE fo.family_status = 'active'
+            AND fo.canonical_parent_key <> 'unassigned'
+            AND tr.cpc_subclass IN ({ph})
+            GROUP BY fo.canonical_parent_key
+            HAVING COUNT(*) >= %s
+            ORDER BY {tech_sort} DESC
+            LIMIT %s OFFSET %s
+        """, (*subclasses, min_families, per_page, offset))
+
+    else:
+        count_row = db.query_one(
+            "SELECT COUNT(*) AS n FROM entity_scores WHERE active_families >= %s",
+            (min_families,)
+        )
+        rows = db.query(f"""
+            SELECT canonical_parent_key,
+                   patent_asset_index, active_families,
+                   avg_ci, avg_tr, avg_mc, max_ci
+            FROM entity_scores
+            WHERE active_families >= %s
+            ORDER BY {sort_by} DESC
+            LIMIT %s OFFSET %s
+        """, (min_families, per_page, offset))
+
+    return LeaderboardResponse(
+        total    = int(count_row["n"]),
+        page     = page,
+        per_page = per_page,
+        results  = [EntityScore(**r) for r in rows]
+    )
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 2. ENTITY PROFILE
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/entity/{canonical_parent_key}", response_model=EntityProfile)
+def entity_profile(canonical_parent_key: str):
+    key = canonical_parent_key.lower().strip()
+
+    scores = db.query_one("""
+        SELECT es.canonical_parent_key,
+               eh.ultimate_parent_name,
+               eh.hierarchy_source,
+               es.patent_asset_index, es.active_families,
+               es.avg_ci, es.avg_tr, es.avg_mc, es.max_ci
+        FROM entity_scores es
+        LEFT JOIN entity_hierarchy eh
+               ON eh.canonical_parent_key = es.canonical_parent_key
+        WHERE es.canonical_parent_key = %s
+        LIMIT 1
+    """, (key,))
+
+    if not scores:
+        raise HTTPException(status_code=404, detail=f"Entity '{key}' not found")
+
+    tech = db.query("""
+        SELECT tr.cpc_subclass,
+            COUNT(*)                                              AS families,
+            ROUND(SUM(fs.competitive_impact::numeric), 2)        AS total_ci,
+            ROUND(
+                100.0 * SUM(fs.competitive_impact::numeric) /
+                NULLIF(SUM(SUM(fs.competitive_impact::numeric)) OVER (), 0),
+            1)                                                    AS pct_of_total
+        FROM family_ownership fo
+        JOIN family_scores fs        ON fs.family_id = fo.family_id
+        JOIN technology_relevance tr ON tr.family_id = fo.family_id
+        WHERE fo.canonical_parent_key = %s
+        AND fo.family_status = 'active'
+        AND fs.is_active = 1
+        GROUP BY tr.cpc_subclass
+        ORDER BY total_ci DESC
+        LIMIT 15
+    """, (key,))
+
+    trend = db.query("""
+        SELECT f.grant_year,
+            COUNT(*)                                              AS active_families,
+            ROUND(AVG(fs.competitive_impact::numeric), 3)        AS avg_ci,
+            ROUND(SUM(fs.competitive_impact::numeric), 2)        AS total_ci
+        FROM family_ownership fo
+        JOIN family_scores fs ON fs.family_id = fo.family_id
+        JOIN families f       ON f.family_id  = fo.family_id
+        WHERE fo.canonical_parent_key = %s
+        AND fo.family_status = 'active'
+        AND fs.is_active = 1
+        AND f.grant_year IS NOT NULL
+        GROUP BY f.grant_year
+        ORDER BY f.grant_year ASC
+    """, (key,))
+
+    top_families = db.query("""
+        SELECT fo.family_id,
+            f.grant_year,
+            ROUND(fs.competitive_impact::numeric,   3) AS competitive_impact,
+            ROUND(fs.technology_relevance::numeric, 3) AS technology_relevance,
+            ROUND(fs.market_coverage::numeric,      3) AS market_coverage,
+            mc.years_remaining,
+            mc.member_count
+        FROM family_ownership fo
+        JOIN family_scores fs   ON fs.family_id = fo.family_id
+        JOIN families f         ON f.family_id  = fo.family_id
+        JOIN market_coverage mc ON mc.family_id = fo.family_id
+        WHERE fo.canonical_parent_key = %s
+        AND fo.family_status = 'active'
+        AND fs.is_active = 1
+        ORDER BY fs.competitive_impact DESC
+        LIMIT 10
+    """, (key,))
+
+    return EntityProfile(
+        **scores,
+        tech_breakdown = [TechBreakdown(**t) for t in tech],
+        citation_trend = [CitationTrend(**t) for t in trend],
+        top_families   = [TopFamily(**f) for f in top_families]
+    )
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 3. SEARCH (entity name search)
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/search", response_model=SearchResponse)
+def search(
+    q     : str = Query(..., min_length=2, max_length=100),
+    limit : int = Query(20, ge=1, le=50)
+):
+    q_clean = q.strip().lower()
+
+    rows = db.query("""
+        SELECT *
+        FROM (
+            SELECT DISTINCT ON (es.canonical_parent_key)
+                es.canonical_parent_key,
+                eh.ultimate_parent_name,
+                es.patent_asset_index,
+                es.active_families
+            FROM entity_scores es
+            LEFT JOIN entity_hierarchy eh
+                ON eh.canonical_parent_key = es.canonical_parent_key
+            WHERE es.canonical_parent_key ILIKE %s
+               OR eh.ultimate_parent_name  ILIKE %s
+            ORDER BY es.canonical_parent_key
+        ) deduped
+        ORDER BY
+            CASE WHEN canonical_parent_key = %s     THEN 0
+                 WHEN canonical_parent_key ILIKE %s THEN 1
+                 ELSE 2 END,
+            patent_asset_index DESC NULLS LAST
+        LIMIT %s
+    """, (f"%{q_clean}%", f"%{q_clean}%", q_clean, f"{q_clean}%", limit))
+
+    return SearchResponse(query=q, results=[SearchResult(**r) for r in rows])
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 4. TECHNOLOGY EMERGENCE
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/emergence")
+def emergence(limit: int = Query(25, ge=1, le=100)):
+    rows = db.query("""
+        SELECT cpc_group, recent_families, prior_families,
+               filing_growth, avg_acceleration,
+               new_entrant_count, emergence_score
+        FROM technology_emergence
+        ORDER BY emergence_score DESC
+        LIMIT %s
+    """, (limit,))
+    return {"results": rows}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 5. GREEN LEADERBOARD
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/green")
+def green(
+    limit    : int           = Query(25, ge=1, le=100),
+    subclass : Optional[str] = None
+):
+    if subclass:
+        rows = db.query("""
+            SELECT canonical_parent_key,
+                   ROUND(SUM(green_pai)::numeric, 1)  AS total_green_pai,
+                   SUM(green_families)                AS green_families
+            FROM entity_green_profile
+            WHERE green_subclass = %s
+            GROUP BY canonical_parent_key
+            ORDER BY total_green_pai DESC
+            LIMIT %s
+        """, (subclass, limit))
+    else:
+        rows = db.query("""
+            SELECT canonical_parent_key,
+                   ROUND(SUM(green_pai)::numeric, 1)  AS total_green_pai,
+                   SUM(green_families)                AS green_families
+            FROM entity_green_profile
+            GROUP BY canonical_parent_key
+            ORDER BY total_green_pai DESC
+            LIMIT %s
+        """, (limit,))
+
+    return {"results": rows}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 6. FAMILY DETAIL
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/family/{family_id}")
+def family_detail(family_id: int):
+    row = db.query_one("""
+        SELECT fo.family_id,
+               fo.family_owner_entity_id,
+               fo.canonical_parent_key,
+               fo.family_owner_ultimate_parent,
+               fo.family_status,
+               f.grant_year,
+               f.member_count,
+               f.earliest_patent_date,
+               ROUND(fs.competitive_impact::numeric,   3) AS competitive_impact,
+               ROUND(fs.technology_relevance::numeric, 3) AS technology_relevance,
+               ROUND(fs.market_coverage::numeric,      3) AS market_coverage,
+               mc.years_remaining,
+               mc.is_active,
+               mc.size_score,
+               mc.term_score,
+               ls_agg.active_count,
+               ls_agg.lapsed_count,
+               ls_agg.expired_count,
+               fc.forward_citation_count,
+               fc.backward_citation_count,
+               fc.self_citation_count,
+               fv.velocity_3y,
+               fv.acceleration,
+               fv.burst
+        FROM family_ownership fo
+        JOIN families f             ON f.family_id  = fo.family_id
+        LEFT JOIN family_scores fs  ON fs.family_id = fo.family_id
+        LEFT JOIN market_coverage mc ON mc.family_id = fo.family_id
+        LEFT JOIN family_citations fc ON fc.family_id = fo.family_id
+        LEFT JOIN family_velocity fv  ON fv.family_id = fo.family_id
+        LEFT JOIN (
+            SELECT pfm.family_id,
+                   SUM(CASE WHEN ls.status = 'active'  THEN 1 ELSE 0 END) AS active_count,
+                   SUM(CASE WHEN ls.status = 'lapsed'  THEN 1 ELSE 0 END) AS lapsed_count,
+                   SUM(CASE WHEN ls.status = 'expired' THEN 1 ELSE 0 END) AS expired_count
+            FROM patent_family_members pfm
+            JOIN legal_status ls ON ls.patent_id = pfm.patent_id
+            WHERE pfm.family_id = %s
+            GROUP BY pfm.family_id
+        ) ls_agg ON ls_agg.family_id = fo.family_id
+        WHERE fo.family_id = %s
+        LIMIT 1
+    """, (family_id, family_id))
+
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Family {family_id} not found")
+
+    timeline = db.query("""
+        SELECT citing_year, citations_received,
+               external_citations, distinct_citing_owners
+        FROM family_citation_timeline
+        WHERE family_id = %s
+        ORDER BY citing_year ASC
+    """, (family_id,))
+
+    return {**row, "citation_timeline": timeline}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# 7. COMPARE
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/compare")
+def compare(entities: str = Query(..., description="Comma-separated canonical_parent_keys")):
+    keys = [e.strip().lower() for e in entities.split(",") if e.strip()][:10]
+
+    if not keys:
+        raise HTTPException(status_code=400, detail="No entities provided")
+
+    rows = db.query("""
+        SELECT es.canonical_parent_key,
+               eh.ultimate_parent_name,
+               es.patent_asset_index,
+               es.active_families,
+               es.avg_ci,
+               es.avg_tr,
+               es.avg_mc,
+               es.max_ci
+        FROM entity_scores es
+        LEFT JOIN entity_hierarchy eh
+               ON eh.canonical_parent_key = es.canonical_parent_key
+        WHERE es.canonical_parent_key = ANY(%s)
+        ORDER BY es.patent_asset_index DESC
+    """, (keys,))
+
+    return {"entities": keys, "results": rows}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CUSTOM QUERY ENDPOINT — internal use by Protégé only
+# ══════════════════════════════════════════════════════════════════════════════
+@app.post("/api/query")
+def custom_query(body: QueryRequest):
+    sql         = body.sql.strip()
+    params      = body.params or []
+    description = body.description or ""
+
+    if not sql:
+        raise HTTPException(status_code=400, detail="sql is required")
+
+    sql_upper = sql.upper().lstrip()
+    if not sql_upper.startswith("SELECT"):
+        raise HTTPException(status_code=400, detail="Only SELECT queries allowed")
+
+    if ";" in sql.rstrip().rstrip(";"):
+        raise HTTPException(status_code=400, detail="Multiple statements are not allowed")
+
+    blocked = ["INSERT","UPDATE","DELETE","DROP","CREATE",
+               "ALTER","TRUNCATE","GRANT","REVOKE","EXECUTE",
+               "MERGE","COPY","CALL","COMMENT","VACUUM"]
+    pattern = r"\b(" + "|".join(blocked) + r")\b"
+    hit = re.search(pattern, sql_upper)
+    if hit:
+        raise HTTPException(status_code=400, detail=f"Keyword '{hit.group(1)}' not allowed")
+
+    if not re.search(r"\bLIMIT\b", sql_upper):
+        sql = sql.rstrip(";") + " LIMIT 200"
+
+    try:
+        rows = db.query(sql, params if params else None)
+        return {"description": description, "rows": rows, "row_count": len(rows)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PATENT FULL-TEXT SEARCH (Postgres tsvector + GIN) — ranked SAMPLE
+# ══════════════════════════════════════════════════════════════════════════════
+# ── REPLACE /api/patents/search (now CPC-gateable) ────────────────────────────
+@app.get("/api/patents/search", response_model=PatentSearchResponse)
+def patents_search(
+    terms        : str           = Query(..., description="Comma-separated terms, OR'd"),
+    limit        : int           = Query(20, ge=1, le=100),
+    cpc_subclass : Optional[str] = Query(None, description="Comma-separated CPC subclasses to gate the sample"),
+):
+    term_list = [t.strip() for t in terms.split(",") if t.strip()]
+    if not term_list:
+        raise HTTPException(status_code=400, detail="At least one term is required")
+
+    tsq = _terms_to_tsquery(term_list)
+    if not tsq:
+        raise HTTPException(status_code=400, detail="No valid terms")
+
+    subs = [s.strip().upper() for s in (cpc_subclass or "").split(",") if s.strip()]
+
+    try:
+        if subs:
+            count_row = db.query_one("""
+                SELECT count(*) AS n
+                FROM patent_fulltext pf
+                WHERE pf.search_tsv @@ to_tsquery('english', %s)
+                  AND EXISTS (SELECT 1 FROM patent_cpc pc
+                              WHERE pc.patent_id = pf.patent_id
+                                AND pc.cpc_subclass = ANY(%s))
+            """, (tsq, subs))
+            rows = db.query("""
+                SELECT pf.patent_id, pf.title_abs,
+                       ts_rank(pf.search_tsv, q) AS score
+                FROM patent_fulltext pf, to_tsquery('english', %s) AS q
+                WHERE pf.search_tsv @@ q
+                  AND EXISTS (SELECT 1 FROM patent_cpc pc
+                              WHERE pc.patent_id = pf.patent_id
+                                AND pc.cpc_subclass = ANY(%s))
+                ORDER BY score DESC
+                LIMIT %s
+            """, (tsq, subs, limit))
+        else:
+            count_row = db.query_one("""
+                SELECT count(*) AS n FROM patent_fulltext
+                WHERE search_tsv @@ to_tsquery('english', %s)
+            """, (tsq,))
+            rows = db.query("""
+                SELECT pf.patent_id, pf.title_abs,
+                       ts_rank(pf.search_tsv, q) AS score
+                FROM patent_fulltext pf, to_tsquery('english', %s) AS q
+                WHERE pf.search_tsv @@ q
+                ORDER BY score DESC
+                LIMIT %s
+            """, (tsq, limit))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"FTS query failed: {e}")
+
+    total_hits = int(count_row["n"]) if count_row else 0
+    results = [
+        PatentSearchHit(
+            patent_id      = r["patent_id"],
+            score          = float(r["score"]),
+            title_abstract = r["title_abs"] or "",
+        )
+        for r in rows
+    ]
+    return PatentSearchResponse(terms=term_list, total_hits=total_hits, results=results)
+
+
+# ── NEW: store full matching set (FTS + CPC join) → search_id ─────────────────
+@app.post("/api/patents/store", response_model=PatentStoreResponse)
+def patents_store(body: PatentStoreRequest):
+    term_list = [t.strip() for t in body.terms.split(",") if t.strip()]
+    if not term_list:
+        raise HTTPException(status_code=400, detail="At least one term is required")
+
+    subs = [s.strip().upper() for s in (body.cpc_subclass or "").split(",") if s.strip()]
+    if not subs:
+        raise HTTPException(status_code=400, detail="cpc_subclass is required")
+
+    tsq = _terms_to_tsquery(term_list)
+    if not tsq:
+        raise HTTPException(status_code=400, detail="No valid terms")
+
+    search_id = str(uuid4())
+
+    try:
+        # housekeeping
+        db.execute("DELETE FROM patent_search_cache WHERE expires_at < now()")
+
+        # FTS + CPC gate in ONE query; rank by relevance; store the full set
+        db.execute("""
+            INSERT INTO patent_search_cache (search_id, patent_id, rank, expires_at)
+            SELECT %s,
+                   pf.patent_id,
+                   (row_number() OVER (ORDER BY ts_rank(pf.search_tsv, q) DESC))::int,
+                   now() + interval '24 hours'
+            FROM patent_fulltext pf, to_tsquery('english', %s) AS q
+            WHERE pf.search_tsv @@ q
+              AND EXISTS (SELECT 1 FROM patent_cpc pc
+                          WHERE pc.patent_id = pf.patent_id
+                            AND pc.cpc_subclass = ANY(%s))
+            ON CONFLICT (search_id, patent_id) DO NOTHING
+        """, (search_id, tsq, subs))
+
+        count_row = db.query_one(
+            "SELECT COUNT(*) AS n FROM patent_search_cache WHERE search_id = %s",
+            (search_id,))
+        stored_count = int(count_row["n"]) if count_row else 0
+
+        sample_rows = db.query("""
+            SELECT psc.patent_id, psc.rank, pf.title_abs
+            FROM patent_search_cache psc
+            JOIN patent_fulltext pf ON pf.patent_id = psc.patent_id
+            WHERE psc.search_id = %s
+            ORDER BY psc.rank ASC
+            LIMIT %s
+        """, (search_id, body.limit or 50))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"store failed: {e}")
+
+    sample = [
+        PatentSearchHit(
+            patent_id      = r["patent_id"],
+            score          = round(1.0 / (1 + (r["rank"] or 0)), 6),
+            title_abstract = r["title_abs"] or "",
+        )
+        for r in sample_rows
+    ]
+    return PatentStoreResponse(
+        search_id=search_id, terms=term_list,
+        stored_count=stored_count, sample=sample,
+    )
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PATENT IDS — ALL matching patent_ids (Postgres FTS, single fast query)
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/patents/ids", response_model=PatentIdsResponse)
+def patents_ids(
+    terms        : str           = Query(..., description="Comma-separated terms, OR'd together"),
+    cpc_subclass : Optional[str] = Query(None, description="Comma-separated CPC subclasses to gate by"),
+):
+    """
+    Returns EVERY matching patent_id in one query (tsvector + GIN index).
+    Optionally gate to CPC subclasses via the patent_cpc table.
+    """
+    term_list = [t.strip() for t in terms.split(",") if t.strip()]
+    if not term_list:
+        raise HTTPException(status_code=400, detail="At least one term is required")
+
+    tsq = _terms_to_tsquery(term_list)
+    if not tsq:
+        raise HTTPException(status_code=400, detail="No valid terms")
+
+    subs = [s.strip().upper() for s in (cpc_subclass or "").split(",") if s.strip()]
+
+    try:
+        if subs:
+            rows = db.query("""
+                SELECT pf.patent_id
+                FROM patent_fulltext pf
+                WHERE pf.search_tsv @@ to_tsquery('english', %s)
+                  AND EXISTS (
+                      SELECT 1 FROM patent_cpc pc
+                      WHERE pc.patent_id = pf.patent_id
+                        AND pc.cpc_subclass = ANY(%s)
+                  )
+            """, (tsq, subs))
+        else:
+            rows = db.query("""
+                SELECT patent_id
+                FROM patent_fulltext
+                WHERE search_tsv @@ to_tsquery('english', %s)
+            """, (tsq,))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"FTS query failed: {e}")
+
+    ids = [r["patent_id"] for r in rows]
+    return PatentIdsResponse(
+        terms      = term_list,
+        total_ids  = len(ids),
+        patent_ids = ids,
+    )
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PATENT TEXT — fetch title/abstract (+ optional claims) by id(s) from Postgres
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/api/patents/text", response_model=PatentTextResponse)
+def patents_text(
+    patent_ids     : str  = Query(..., description="Comma-separated patent_ids (max 50)"),
+    include_claims : bool = Query(False, description="Include full claims text in response"),
+):
+    id_list = [p.strip() for p in patent_ids.split(",") if p.strip()]
+    if not id_list:
+        raise HTTPException(status_code=400, detail="At least one patent_id is required")
+    if len(id_list) > 50:
+        raise HTTPException(status_code=400, detail="Max 50 patent_ids per request")
+
+    try:
+        if include_claims:
+            rows = db.query("""
+                SELECT patent_id, title_abs, claims
+                FROM patent_fulltext
+                WHERE patent_id = ANY(%s)
+            """, (id_list,))
+        else:
+            rows = db.query("""
+                SELECT patent_id, title_abs
+                FROM patent_fulltext
+                WHERE patent_id = ANY(%s)
+            """, (id_list,))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Query failed: {e}")
+
+    results = [
+        PatentText(
+            patent_id      = r["patent_id"],
+            title_abstract = r["title_abs"] or "",
+            claims         = r.get("claims") if include_claims else None,
+        )
+        for r in rows
+    ]
+
+    found_ids = {r.patent_id for r in results}
+    not_found = [pid for pid in id_list if pid not in found_ids]
+
+    return PatentTextResponse(
+        requested = len(id_list),
+        found     = len(results),
+        results   = results,
+        not_found = not_found,
+    )
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Lambda handler
+# ══════════════════════════════════════════════════════════════════════════════
+_mangum = Mangum(app, lifespan="off", api_gateway_base_path="/prod")
+
+def handler(event, context):
+    return _mangum(event, context)
