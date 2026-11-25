@@ -310,6 +310,7 @@ export function ChatPage() {
 
         const loaded: Chat[] = items.map((item) => ({
           id: item.conversationId,
+          kind: 'protege' as ChatKind,
           conversationId: item.conversationId,
           title: item.title || 'New chat',
           meta: formatRelativeTime(item.lastMessageAt ?? null),
