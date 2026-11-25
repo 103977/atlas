@@ -65,6 +65,27 @@ R11 → (R12) → R13 → DONE. Entering R4B needs an approved `scope_version` a
 approval; R6 needs approved strategy, query and criteria versions plus the R5 approval; R10 needs
 the screening result and taxonomy versions plus R9; and so on. Backward moves are always allowed.
 
+## Front-end integration (WebSocket)
+
+The agent is wired into the existing Protégé WebSocket API (`protege-ws`, Cognito-authorised at
+`$connect`) through three new routes served by `atlas-ws-router-ipl`. Existing routes and Lambdas
+are untouched. Deploy with `bash ws_router/deploy.sh`.
+
+| Client sends (`action`) | What happens | Events the client receives |
+|---|---|---|
+| `atlaschat {query, caseId?}` | Router enqueues to SQS `atlas-agent-queue`; `atlas-agent-ipl` consumes it (batch 1, up to 4 concurrent) and runs the turn | `conversation {caseId}`, `tool_running / tool_done` per Sub Agent and tool, `text` (final reply), `done {stage}` or `error` |
+| `atlascases` | Router lists the user's cases from atlas-api | `atlas_cases {cases:[{caseId,title,stage,updatedAt}]}` |
+| `atlashistory {caseId}` | Router returns the saved conversation of a case | `atlas_history {caseId, stage, messages}` |
+
+The SQS path removes the 29-second WebSocket integration limit and the proxy problem: the client
+holds only the socket, and the agent posts to the connection whenever it has progress. Queue
+visibility timeout is 960 s and `maxReceiveCount` is 1, so a turn is never run twice.
+
+The `atlas-main` front end (Vite + React) has a **Quick chat / Atlas workflow** switch in the
+sidebar. Quick chat is the original single-agent Protégé assistant; Atlas workflow lists cases
+with their stage, replays case history, and sends `atlaschat`. Approval answers are just
+messages ("A", "continue", or a correction).
+
 ## Capabilities
 
 - Scope structuring with target candidates, boundaries, population breadth options and a
@@ -112,8 +133,11 @@ the screening result and taxonomy versions plus R9; and so on. Backward moves ar
   continuing someone else's case. Authentication belongs in the front end or an API layer.
 - **No concurrency control.** Two simultaneous turns on the same case can overwrite each other's
   conversation state.
-- **Direct invoke only.** There is no HTTP endpoint for the agent yet (a sync HTTP call would hit
-  the 30-second gateway limit).
+- **Entry points are direct invoke and the WebSocket/SQS path.** There is no plain HTTP endpoint
+  for the agent (a sync HTTP call would hit the 30-second gateway limit).
+- **One turn per case at a time.** If a user sends a second message while a long turn is running,
+  both run and the later one can overwrite the conversation state. The front end disables the
+  composer while a send is pending, but nothing enforces this server-side yet.
 
 ## Files
 

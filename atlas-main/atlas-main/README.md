@@ -1,16 +1,32 @@
-# React + Vite
+# atlas-main (IP Atlas front end)
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Vite + React + TypeScript single-page app for IP Atlas. Cognito login, WebSocket chat, Plotly
+dashboards. Deployed to Amplify app `protege-frontend` by the GitHub Actions workflow in
+`.github/workflows/deploy.yml` on every push to `main` (self-hosted Windows runner, OIDC role).
 
-Currently, two official plugins are available:
+## Two chat modes (sidebar switch)
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+| Mode | Backend | Use |
+|---|---|---|
+| **Quick chat** | `sendmessage` route → Protégé single-agent worker (`worker-ipl`) | Fast questions: rankings, entity profiles, ad-hoc searches, charts |
+| **Atlas workflow** | `atlaschat` route → SQS → `atlas-agent-ipl` (Main Agent + 7 Sub Agents) | Full landscape cases: scope → search design → screening → reading → analysis, with approval gates R3/R5/R7/R9/R11 |
 
-## React Compiler
+Atlas cases are listed from atlas-api with their stage badge (`atlascases`), history is replayed
+over the socket (`atlashistory`), and every approval answer is an ordinary message. A long stage
+shows progress steps (which Sub Agent is running) until the Main Agent's reply arrives; turns can
+take up to 15 minutes.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Build
 
-## Expanding the ESLint configuration
+```
+npm ci
+npm run build          # needs VITE_COGNITO_CLIENT_ID, VITE_COGNITO_POOL_ID, VITE_HISTORY_API_BASE, VITE_WS_URL
+```
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+The four `VITE_*` values are the same as the Amplify app's environment variables; the workflow
+reads them from repository variables.
+
+## Files touched for the Atlas workflow
+
+- `src/pages/ChatPage.tsx`: `ChatKind` (`protege` | `atlas`), mode switch, case list with stage,
+  `atlaschat` / `atlascases` / `atlashistory` messages, Atlas suggestions and copy.

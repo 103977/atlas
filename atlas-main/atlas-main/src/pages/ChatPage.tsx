@@ -92,13 +92,33 @@ interface Message {
   spec?: Record<string, unknown>
 }
 
+// 'protege' = the original single-agent chat (sendmessage route, DynamoDB history).
+// 'atlas'   = the staged multi-agent workflow (atlaschat route, case state in atlas-api).
+type ChatKind = 'protege' | 'atlas'
+
 interface Chat {
   id: string
+  kind: ChatKind
   conversationId: string | null
+  caseId?: string | null
+  stage?: string | null
   title: string
   meta: string
   messages: Message[]
   messagesLoaded: boolean
+}
+
+const ATLAS_SUGGESTIONS = [
+  { label: 'Start a landscape case', hint: 'Build a patent landscape of long-acting injectable antipsychotic formulations in US granted patents; exclude veterinary and diagnostics.' },
+  { label: 'Competitor technology map', hint: 'Map the small-molecule GnRH antagonist patents (elagolix, relugolix, linzagolix) for endometriosis and identify the key holders.' },
+  { label: 'White space scan', hint: 'Where are competitors not filing in oral peptide delivery for GLP-1 agonists? US granted patents only.' },
+  { label: 'Continue', hint: 'continue' },
+]
+
+const STAGE_LABELS: Record<string, string> = {
+  R1: 'Input', R2: 'Scoping', R3: 'Scope approval', R4A: 'Discovery', R4B: 'Search design', R5: 'Strategy approval',
+  R6: 'Search + screening', R7: 'Screening approval', R8: '2nd screening', R9: 'Reading approval', R10: 'Reading',
+  R11: 'Analysis selection', R12: 'Research', R13: 'Analysis', DONE: 'Done',
 }
 
 interface MessageGroup {
@@ -179,9 +199,10 @@ export function ChatPage() {
   const userInitials = initialsFromName(userName, userEmail)
 
   const [chats, setChats] = useState<Chat[]>(() => [
-    { id: nextId(), conversationId: null, title: 'New chat', meta: 'Just now', messages: [], messagesLoaded: true },
+    { id: nextId(), kind: 'protege', conversationId: null, title: 'New chat', meta: 'Just now', messages: [], messagesLoaded: true },
   ])
   const [activeChatId, setActiveChatId] = useState(() => chats[0].id)
+  const [mode, setMode] = useState<ChatKind>('protege')
   const [input, setInput] = useState('')
   const [sendingChatId, setSendingChatId] = useState<string | null>(null)
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH)
@@ -248,7 +269,12 @@ export function ChatPage() {
     function connect() {
       const socket = new WebSocket(`${WS_URL}?token=${idToken}`)
       socketRef.current = socket
-      socket.onopen = () => { reconnectAttemptsRef.current = 0; if (cancelled) socket.close() }
+      socket.onopen = () => {
+        reconnectAttemptsRef.current = 0
+        if (cancelled) { socket.close(); return }
+        // Atlas workflow cases live in atlas-api; the router answers with an atlas_cases event
+        socket.send(JSON.stringify({ action: 'atlascases' }))
+      }
       socket.onmessage = (e) => handleSocketMessage(e.data)
       socket.onclose = () => {
         if (cancelled) return
@@ -312,17 +338,43 @@ export function ChatPage() {
   function handleSocketMessage(raw: string) {
     let data: Record<string, unknown>
     try { data = JSON.parse(raw) } catch { return }
+
+    // ── Atlas workflow events that are not tied to a pending send ──
+    if (data.event === 'atlas_cases') {
+      const cases = (data.cases as Array<{ caseId: string; title?: string; stage?: string; updatedAt?: string }>) || []
+      setChats((prev) => {
+        const known = new Map(prev.filter((c) => c.kind === 'atlas' && c.caseId).map((c) => [c.caseId!, c]))
+        const fresh: Chat[] = cases.map((k) => {
+          const existing = known.get(k.caseId)
+          return existing
+            ? { ...existing, stage: k.stage, title: k.title || existing.title, meta: k.updatedAt ? formatRelativeTime(Date.parse(k.updatedAt)) : existing.meta }
+            : { id: `case:${k.caseId}`, kind: 'atlas', conversationId: k.caseId, caseId: k.caseId, stage: k.stage, title: k.title || 'Atlas case',
+                meta: k.updatedAt ? formatRelativeTime(Date.parse(k.updatedAt)) : '', messages: [], messagesLoaded: false }
+        })
+        const others = prev.filter((c) => c.kind !== 'atlas' || !c.caseId)
+        return [...others, ...fresh]
+      })
+      return
+    }
+    if (data.event === 'atlas_history') {
+      const caseId = data.caseId as string
+      setChats((prev) => prev.map((c) => (c.kind === 'atlas' && c.caseId === caseId
+        ? { ...c, stage: (data.stage as string) || c.stage, messages: parseHistoryMessages((data.messages as Record<string, unknown>[]) || []), messagesLoaded: true }
+        : c)))
+      return
+    }
+
     const chatId = pendingChatIdRef.current
     if (!chatId) return
 
     switch (data.event) {
       case 'conversation':
-        updateChat(chatId, (c) => ({ ...c, conversationId: data.conversationId as string }))
+        updateChat(chatId, (c) => ({ ...c, conversationId: data.conversationId as string, caseId: (data.caseId as string) || c.caseId }))
         break
       case 'tool_running':
         updateChat(chatId, (c) => ({
           ...c,
-          messages: [...c.messages, { id: nextId(), role: 'assistant', type: 'step', tool: data.tool as string, label: TOOL_LABELS[data.tool as string] || `Using ${data.tool}`, done: false, error: null }],
+          messages: [...c.messages, { id: nextId(), role: 'assistant', type: 'step', tool: data.tool as string, label: (data.label as string) || TOOL_LABELS[data.tool as string] || `Using ${data.tool}`, done: false, error: null }],
         }))
         break
       case 'tool_done':
@@ -358,18 +410,31 @@ export function ChatPage() {
         setSendingChatId(null); pendingChatIdRef.current = null
         break
       case 'done':
-        updateChat(chatId, (c) => ({ ...c, messages: c.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m)) }))
+        updateChat(chatId, (c) => ({ ...c, stage: (data.stage as string) || c.stage, messages: c.messages.map((m) => (m.streaming ? { ...m, streaming: false } : m)) }))
         setSendingChatId(null); pendingChatIdRef.current = null
         break
     }
   }
 
   function handleNewChat() {
-    const existingDraft = chats.find((c) => !c.conversationId && c.messages.length === 0)
+    const existingDraft = chats.find((c) => c.kind === mode && !c.conversationId && c.messages.length === 0)
     if (existingDraft) { setActiveChatId(existingDraft.id); setInput(''); return }
-    const chat: Chat = { id: nextId(), conversationId: null, title: 'New chat', meta: 'Just now', messages: [], messagesLoaded: true }
+    const chat: Chat = { id: nextId(), kind: mode, conversationId: null, caseId: null, title: mode === 'atlas' ? 'New case' : 'New chat', meta: 'Just now', messages: [], messagesLoaded: true }
     setChats((prev) => [chat, ...prev])
     setActiveChatId(chat.id)
+    setInput('')
+  }
+
+  function switchMode(next: ChatKind) {
+    if (next === mode) return
+    setMode(next)
+    const first = chats.find((c) => c.kind === next)
+    if (first) setActiveChatId(first.id)
+    else {
+      const chat: Chat = { id: nextId(), kind: next, conversationId: null, caseId: null, title: next === 'atlas' ? 'New case' : 'New chat', meta: 'Just now', messages: [], messagesLoaded: true }
+      setChats((prev) => [chat, ...prev])
+      setActiveChatId(chat.id)
+    }
     setInput('')
   }
 
@@ -380,6 +445,13 @@ export function ChatPage() {
   async function handleSelectChat(chat: Chat) {
     setActiveChatId(chat.id)
     if (chat.messagesLoaded || !chat.conversationId) return
+    if (chat.kind === 'atlas') {
+      // history for Atlas cases comes back over the socket as an atlas_history event
+      if (socketRef.current?.readyState === WebSocket.OPEN) {
+        socketRef.current.send(JSON.stringify({ action: 'atlashistory', caseId: chat.caseId }))
+      }
+      return
+    }
     try {
       const res = await fetch(`${HISTORY_API_BASE}/conversations/${chat.conversationId}/messages`, { headers: { Authorization: `Bearer ${idToken}` } })
       if (!res.ok) throw new Error(`Failed: ${res.status}`)
@@ -389,6 +461,13 @@ export function ChatPage() {
   }
 
   async function performDelete(chat: Chat) {
+    if (chat.kind === 'atlas') {
+      // Atlas cases are research assets in atlas-api and are never deleted from the UI; hide locally only.
+      const remaining = chats.filter((c) => c.id !== chat.id)
+      setChats(remaining)
+      if (activeChatId === chat.id) { remaining.length > 0 ? setActiveChatId(remaining[0].id) : handleNewChat() }
+      return
+    }
     if (chat.conversationId) {
       try {
         await fetch(`${HISTORY_API_BASE}/conversations/${chat.conversationId}`, { method: 'DELETE', headers: { Authorization: `Bearer ${idToken}` } })
@@ -406,7 +485,11 @@ export function ChatPage() {
     const chatId = activeChatId
     updateChat(chatId, (c) => ({ ...c, title: c.messages.length === 0 ? trimmed.slice(0, 40) : c.title, meta: 'Just now', messages: [...c.messages, { id: nextId(), role: 'user', type: 'text', text: trimmed }] }))
     setInput(''); setSendingChatId(chatId); pendingChatIdRef.current = chatId
-    socketRef.current.send(JSON.stringify({ action: 'sendmessage', query: trimmed, conversationId: activeChat?.conversationId || undefined }))
+    if (activeChat?.kind === 'atlas') {
+      socketRef.current.send(JSON.stringify({ action: 'atlaschat', query: trimmed, caseId: activeChat?.caseId || undefined }))
+    } else {
+      socketRef.current.send(JSON.stringify({ action: 'sendmessage', query: trimmed, conversationId: activeChat?.conversationId || undefined }))
+    }
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
@@ -517,21 +600,35 @@ export function ChatPage() {
       <div className="flex flex-1 overflow-hidden">
         {/* Sidebar */}
         <aside className="flex flex-col border-r shrink-0 overflow-hidden" style={{ width: sidebarWidth }}>
-          <div className="p-3">
+          <div className="p-3 space-y-2">
+            <div className="grid grid-cols-2 gap-1 rounded-md bg-muted p-1 text-xs">
+              <button
+                className={cn('rounded px-2 py-1 transition-colors', mode === 'protege' ? 'bg-background shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground')}
+                onClick={() => switchMode('protege')}
+              >
+                Quick chat
+              </button>
+              <button
+                className={cn('rounded px-2 py-1 transition-colors', mode === 'atlas' ? 'bg-background shadow-sm font-medium' : 'text-muted-foreground hover:text-foreground')}
+                onClick={() => switchMode('atlas')}
+              >
+                Atlas workflow
+              </button>
+            </div>
             <Button variant="outline" size="sm" className="w-full justify-start gap-2" onClick={handleNewChat}>
-              <PlusIcon className="h-4 w-4" /> New chat
+              <PlusIcon className="h-4 w-4" /> {mode === 'atlas' ? 'New case' : 'New chat'}
             </Button>
           </div>
 
           <Separator />
 
           <div className="px-3 py-2">
-            <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Recent</p>
+            <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">{mode === 'atlas' ? 'Cases' : 'Recent'}</p>
           </div>
 
           <ScrollArea className="flex-1">
             <div className="px-2 pb-2 space-y-0.5">
-              {chats.map((c) => (
+              {chats.filter((c) => c.kind === mode).map((c) => (
                 <div
                   key={c.id}
                   className={cn(
@@ -543,8 +640,11 @@ export function ChatPage() {
                     className="flex-1 min-w-0 text-left px-3 py-2 text-sm"
                     onClick={() => handleSelectChat(c)}
                   >
-                    <p className="truncate font-medium text-xs">{c.title || 'New chat'}</p>
-                    <p className="truncate text-xs text-muted-foreground">{c.meta}</p>
+                    <p className="truncate font-medium text-xs">{c.title || (c.kind === 'atlas' ? 'New case' : 'New chat')}</p>
+                    <p className="truncate text-xs text-muted-foreground">
+                      {c.kind === 'atlas' && c.stage ? <span className="mr-1 rounded bg-muted px-1 font-mono text-[10px]">{c.stage} · {STAGE_LABELS[c.stage] || ''}</span> : null}
+                      {c.meta}
+                    </p>
                   </button>
                   <div className="shrink-0 pr-1.5 hidden group-hover:flex items-center gap-0.5">
                     {confirmDeleteId === c.id ? (
@@ -596,18 +696,27 @@ export function ChatPage() {
 
         {/* Main */}
         <main className="flex flex-1 flex-col overflow-hidden">
-          <div className="border-b px-4 py-2 shrink-0">
-            <p className="text-sm font-medium truncate">{activeChat?.title || 'New chat'}</p>
+          <div className="border-b px-4 py-2 shrink-0 flex items-center gap-2">
+            <p className="text-sm font-medium truncate">{activeChat?.title || (activeChat?.kind === 'atlas' ? 'New case' : 'New chat')}</p>
+            {activeChat?.kind === 'atlas' && (
+              <span className="ml-auto shrink-0 rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground">
+                {activeChat.stage ? `Stage ${activeChat.stage} · ${STAGE_LABELS[activeChat.stage] || ''}` : 'Atlas workflow · staged, approval-gated'}
+              </span>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-4" ref={scrollRef}>
             {showGreeting ? (
               <div className="flex flex-col items-center justify-center h-full max-w-xl mx-auto text-center gap-4">
                 <img src={logo} alt="IP Atlas" className="h-12 w-12" />
-                <h1 className="text-xl font-semibold">How can I help with the patent landscape?</h1>
-                <p className="text-sm text-muted-foreground">Ask Atlas to analyze Otsuka's patent landscape.</p>
+                <h1 className="text-xl font-semibold">{activeChat?.kind === 'atlas' ? 'Start a patent landscape case' : 'How can I help with the patent landscape?'}</h1>
+                <p className="text-sm text-muted-foreground">
+                  {activeChat?.kind === 'atlas'
+                    ? 'Describe the technology, scope and goal. Atlas structures the scope, designs and tests the search, screens, reads and analyses in stages, and asks for your approval at each gate. Long stages can take several minutes.'
+                    : "Ask Atlas to analyze Otsuka's patent landscape."}
+                </p>
                 <div className="grid grid-cols-2 gap-2 w-full mt-2">
-                  {SUGGESTIONS.map((s) => (
+                  {(activeChat?.kind === 'atlas' ? ATLAS_SUGGESTIONS : SUGGESTIONS).map((s) => (
                     <button
                       key={s.label}
                       className="text-left rounded-lg border p-3 hover:bg-accent transition-colors"
@@ -661,7 +770,7 @@ export function ChatPage() {
                   value={input}
                   onChange={handleInput}
                   onKeyDown={handleKeyDown}
-                  placeholder="Ask Atlas about your patent landscape..."
+                  placeholder={activeChat?.kind === 'atlas' ? 'Describe the landscape you need, or answer the current approval question (e.g. "A")...' : 'Ask Atlas about your patent landscape...'}
                   rows={1}
                   className="border-0 p-0 resize-none min-h-0 focus-visible:ring-0 shadow-none text-sm"
                 />
@@ -675,7 +784,9 @@ export function ChatPage() {
                 </Button>
               </div>
               <p className="text-xs text-muted-foreground text-center mt-2">
-                Atlas surfaces patents from OpenSearch — answers are AI-generated and may be incomplete.
+                {activeChat?.kind === 'atlas'
+                  ? 'Atlas workflow: every stage is recorded with evidence and versions; nothing advances without your approval. Answers are AI-generated and may be incomplete.'
+                  : 'Atlas searches US granted patents (title, abstract, claims) — answers are AI-generated and may be incomplete.'}
               </p>
             </div>
           </div>
