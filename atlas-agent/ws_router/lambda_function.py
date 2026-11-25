@@ -30,8 +30,14 @@ def api(method, path, body=None, query=None):
 
 
 def post(domain, stage, connection_id, payload):
-    mgmt = boto3.client("apigatewaymanagementapi", region_name=REGION, endpoint_url=f"https://{domain}/{stage}")
-    mgmt.post_to_connection(ConnectionId=connection_id, Data=json.dumps(payload, default=str).encode("utf-8"))
+    """Best effort: a closed or invalid connection must not fail the route handler."""
+    try:
+        mgmt = boto3.client("apigatewaymanagementapi", region_name=REGION, endpoint_url=f"https://{domain}/{stage}")
+        mgmt.post_to_connection(ConnectionId=connection_id, Data=json.dumps(payload, default=str).encode("utf-8"))
+        return True
+    except Exception as e:  # GoneException, BadRequestException (invalid id), throttling
+        print(f"post_to_connection failed for {connection_id}: {type(e).__name__}: {str(e)[:200]}")
+        return False
 
 
 def user_of(connection_id):
