@@ -15,3 +15,6 @@ atlas-main.zip
 # local secrets
 .env
 .env.*
+
+# separate clone of the front-end repo (pushed independently)
+protege-frontend-repo/
